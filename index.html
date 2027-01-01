@@ -1,0 +1,258 @@
+<!doctype html>
+<!-- NES Lab. Licença MIT. Copyright (c) 2027 contribuidores do NES Lab.
+É concedida permissão gratuita para usar, copiar, modificar e distribuir este software, mantendo este aviso.
+O software é fornecido "como está", sem garantias. Nenhuma ROM está incluída. -->
+<html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NES Lab</title>
+<style>
+body{margin:0;padding:12px;background:#1d2440;color:#eef;font:14px system-ui,sans-serif}
+main{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
+section{flex:1 1 340px;max-width:620px}
+#tela{width:100%;aspect-ratio:256/240;image-rendering:pixelated;background:#000}
+button,select,input{font:inherit;padding:4px 8px;margin:2px;background:#fff;color:#123;border:0;border-radius:3px}
+button{cursor:pointer;background:#ffd23f}
+h1{margin:0 0 8px;font-size:20px}h2{font-size:15px;margin:12px 0 4px}
+#grade{overflow-x:auto}table{border-collapse:collapse;font:12px monospace}
+td,th{padding:2px 4px;text-align:center}td{cursor:pointer}td.s{background:#ffd23f;color:#000}th{color:#8fd0ff}
+pre{background:#0d1126;padding:8px;overflow:auto;margin:4px 0}
+#bits button{font-family:monospace;min-width:28px}#tile{image-rendering:pixelated;width:96px;height:96px}
+</style>
+<h1>NES Lab</h1>
+<main>
+<section>
+<input type="file" id="rom" accept=".nes">
+<canvas id="tela" width="256" height="240"></canvas>
+<button id="pausa">Pausar</button><button id="passo">Uma instrução</button><button id="quadro">Um quadro</button><button id="reset">Reiniciar</button>
+<div id="msg">Escolha um arquivo .nes (mappers 0, 2 e 3).</div>
+<p>Setas movem. X = botão A (pular), Z = botão B (correr), Enter = Start, Shift = Select.</p>
+<h2>Processador 6502</h2><pre id="cpu"></pre>
+</section>
+<section>
+<h2>Truques do Super Mario Bros</h2>
+<div id="truques"></div>
+<h2>Memória</h2>
+<select id="area"><option value="ram">RAM</option><option value="prg">Programa (PRG)</option><option value="chr">Gráficos (CHR)</option><option value="vram">Cenário (VRAM)</option><option value="pal">Cores (paleta)</option></select>
+<input id="end" size="6" value="0000" aria-label="Endereço em hex"><button id="ir">Ir</button><button id="ant">Anterior</button><button id="prox">Próxima</button>
+<label><input type="checkbox" id="bin">Ver em binário</label>
+<div id="grade"></div>
+<h2>Byte selecionado</h2>
+<div id="info"></div>
+<input id="val" size="4" maxlength="2" aria-label="Novo valor em hex"><button id="gravar">Gravar hex</button>
+<label><input type="checkbox" id="trava">Congelar valor</label>
+<div id="bits"></div><pre id="conta"></pre>
+<div id="boxTile">Tile 8×8 deste byte:<br><canvas id="tile" width="8" height="8"></canvas></div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id), hx=(v,n=2)=>v.toString(16).toUpperCase().padStart(n,'0'), bn=v=>v.toString(2).padStart(8,'0');
+const ram=new Uint8Array(2048),sram=new Uint8Array(8192),vram=new Uint8Array(2048),pal=new Uint8Array(32),oam=new Uint8Array(256);
+let prg,chr,chrRam,mapper,vert,banco=0,cbanco=0;
+let A,X,Y,S,PC,C,Z,I,D,V,N,nmi,parado=0;
+let ctrl,mask,status,oamAd,v,t,fx,w,buf,linha,ciclos,fim,pad=0,strobe=0,shift=0;
+const travas=new Map();
+
+/* ---------- barramento ---------- */
+const prgOff=a=>mapper==2?(a<0xC000?banco*16384:prg.length-16384)+(a&0x3FFF):(a&0x7FFF)%prg.length;
+function rd(a){
+ if(a>=0x8000)return prg[prgOff(a)];
+ if(a<0x2000)return ram[a&2047];
+ if(a<0x4000)return ppuR(a&7);
+ if(a==0x4016){if(strobe)shift=pad;const b=shift&1;shift=(shift>>1)|128;return b|64}
+ return a>=0x6000?sram[a&8191]:0;
+}
+function wr(a,d){
+ if(a<0x2000)ram[a&2047]=d;
+ else if(a<0x4000)ppuW(a&7,d);
+ else if(a==0x4014){for(let i=0;i<256;i++)oam[(oamAd+i)&255]=rd(d*256+i);ciclos-=513}
+ else if(a==0x4016){strobe=d&1;if(strobe)shift=pad}
+ else if(a>=0x8000){if(mapper==2)banco=d%(prg.length/16384);if(mapper==3)cbanco=d%(chr.length/8192)}
+ else if(a>=0x6000)sram[a&8191]=d;
+}
+/* ---------- PPU ---------- */
+const nt=a=>vert?a&0x7FF:((a>>1)&0x400)|(a&0x3FF);
+const pi=a=>(a&0x13)==0x10?a&15:a&31;
+function pr(a){a&=0x3FFF;return a<0x2000?chr[cbanco*8192+a]:a<0x3F00?vram[nt(a)]:pal[pi(a)]}
+function ppuR(r){
+ if(r==2){const s=status;status&=127;w=0;return s}
+ if(r==4)return oam[oamAd];
+ if(r==7){let d=buf;buf=pr(v>=0x3F00?v-0x1000:v);if((v&0x3FFF)>=0x3F00)d=pr(v);v=(v+(ctrl&4?32:1))&0x7FFF;return d}
+ return 0;
+}
+function ppuW(r,d){
+ if(r==0){if(!(ctrl&128)&&d&128&&status&128)nmi=1;ctrl=d;t=(t&~0xC00)|((d&3)<<10)}
+ else if(r==1)mask=d;
+ else if(r==3)oamAd=d;
+ else if(r==4)oam[oamAd++&255]=d,oamAd&=255;
+ else if(r==5){if(!w){t=(t&~31)|(d>>3);fx=d&7}else t=(t&~0x73E0)|((d&7)<<12)|((d&0xF8)<<2);w^=1}
+ else if(r==6){if(!w)t=(t&255)|((d&63)<<8);else v=t=(t&0x7F00)|d;w^=1}
+ else if(r==7){const a=v&0x3FFF;
+  if(a<0x2000){if(chrRam)chr[a]=d}else if(a<0x3F00)vram[nt(a)]=d;else pal[pi(a)]=d&63;
+  v=(v+(ctrl&4?32:1))&0x7FFF}
+}
+const cores='666666002A881412A73B00A45C007E6E0040 6C0600561D00333500 0B48000052 00004F08 00404D000000000000000000ADADAD155FD94240FF7527FEA01ACCB71E7BB53120994E006B6D00388700 0C9300008F32007C8D000000000000000000FFFEFF64B0FF9290FFC676FFF36AFFFE6ECCFE8170EA9E22BCBE0088D800 5CE430 45E082 48CDDE4F4F4F000000000000FFFEFFC0DFFFD3D2FFE8C8FFFBC2FFFEC4EAFECCC5F7D8A5E4E594CFEF96BDF4ABB3F3CCB5EBF2B8B8B8000000000000'.replace(/ /g,'').match(/.{6}/g).map(h=>{const n=parseInt(h,16);return 0xFF000000|((n&255)<<16)|(n&0xFF00)|(n>>16)});
+const ctx=$('tela').getContext('2d'),img=ctx.createImageData(256,240),px=new Uint32Array(img.data.buffer),op=new Uint8Array(256);
+function render(y){
+ op.fill(0);const base=y*256;px.fill(cores[pal[0]&63],base,base+256);
+ if(!(mask&0x18))return;
+ v=(v&~0x41F)|(t&0x41F);
+ if(mask&8){let q=v;const fy=q>>12;
+  for(let i=0;i<33;i++){
+   const tile=vram[nt(0x2000|(q&0xFFF))],at=vram[nt(0x23C0|(q&0xC00)|((q>>4)&0x38)|((q>>2)&7))];
+   const p=(at>>(((q>>4)&4)|(q&2)))&3,a=((ctrl&16)<<8)+tile*16+fy,lo=pr(a),hi=pr(a+8);
+   for(let k=0;k<8;k++){const x=i*8+k-fx,c=((lo>>(7-k))&1)|(((hi>>(7-k))&1)<<1);
+    if(c&&x>=0&&x<256&&(x>7||mask&2)){op[x]=1;px[base+x]=cores[pal[p*4+c]&63]}}
+   if((q&31)==31)q=(q&~31)^0x400;else q++;
+  }}
+ if(mask&16){const h=ctrl&32?16:8,usado=new Uint8Array(256);
+  for(let i=0;i<64;i++){
+   let r=y-oam[i*4]-1;if(r<0||r>=h)continue;
+   let tile=oam[i*4+1];const at=oam[i*4+2],sx=oam[i*4+3];
+   if(at&128)r=h-1-r;
+   let a;if(h==16){a=((tile&1)<<12)+(tile&254)*16+(r&7)+(r>7?16:0)}else a=((ctrl&8)<<9)+tile*16+r;
+   const lo=pr(a),hi=pr(a+8);
+   for(let k=0;k<8;k++){const x=sx+k,b=at&64?k:7-k,c=((lo>>b)&1)|(((hi>>b)&1)<<1);
+    if(!c||x>255||usado[x]||(x<8&&!(mask&4)))continue;
+    usado[x]=1;
+    if(i==0&&op[x]&&x<255)status|=64;
+    if(!(at&32&&op[x]))px[base+x]=cores[pal[16+(at&3)*4+c]&63];
+   }}}
+ if((v&0x7000)!=0x7000)v+=0x1000;else{v&=~0x7000;let cy=(v>>5)&31;
+  if(cy==29){cy=0;v^=0x800}else cy=(cy+1)&31;v=(v&~0x3E0)|(cy<<5)}
+}
+/* ---------- CPU: tabela de opcodes ---------- */
+// modos: 0 nada,1 #imediato,2 zp,3 zp+X,4 zp+Y,5 abs,6 abs+X,7 abs+Y,8 (zp,X),9 (zp),Y,10 relativo,11 indireto,12 acumulador
+const T=[],def=(c,n,m,k)=>T[c]=[n,m,k];
+'ORA AND EOR ADC STA LDA CMP SBC'.split(' ').forEach((n,i)=>{
+ [[1,8,6],[5,2,3],[9,1,2],[13,5,4],[17,9,5],[21,3,4],[25,7,4],[29,6,4]].forEach(([o,m,k])=>{
+  if(n=='STA'){if(m==1)return;if(m==6||m==7)k=5;if(m==9)k=6}def(i*32+o,n,m,k)})});
+'ASL ROL LSR ROR STX LDX DEC INC'.split(' ').forEach((n,i)=>{
+ const b=i*32,y=i==4||i==5;
+ def(b+6,n,2,i>5||i<4?5:3);def(b+14,n,5,i>5||i<4?6:4);def(b+22,n,y?4:3,i>5||i<4?6:4);
+ if(i<4)def(b+10,n,12,2);if(i!=4)def(b+30,n,y?7:6,i==5?4:7)});
+('00 BRK 0 7,20 JSR 5 6,40 RTI 0 6,60 RTS 0 6,08 PHP 0 3,28 PLP 0 4,48 PHA 0 3,68 PLA 0 4,'+
+'18 CLC 0 2,38 SEC 0 2,58 CLI 0 2,78 SEI 0 2,B8 CLV 0 2,D8 CLD 0 2,F8 SED 0 2,88 DEY 0 2,C8 INY 0 2,E8 INX 0 2,CA DEX 0 2,'+
+'8A TXA 0 2,98 TYA 0 2,9A TXS 0 2,A8 TAY 0 2,AA TAX 0 2,BA TSX 0 2,EA NOP 0 2,4C JMP 5 3,6C JMP 11 5,24 BIT 2 3,2C BIT 5 4,'+
+'10 BPL 10 2,30 BMI 10 2,50 BVC 10 2,70 BVS 10 2,90 BCC 10 2,B0 BCS 10 2,D0 BNE 10 2,F0 BEQ 10 2,'+
+'A0 LDY 1 2,A4 LDY 2 3,B4 LDY 3 4,AC LDY 5 4,BC LDY 6 4,84 STY 2 3,94 STY 3 4,8C STY 5 4,A2 LDX 1 2,'+
+'C0 CPY 1 2,C4 CPY 2 3,CC CPY 5 4,E0 CPX 1 2,E4 CPX 2 3,EC CPX 5 4').split(',').forEach(s=>{const[c,n,m,k]=s.split(' ');def(parseInt(c,16),n,+m,+k)});
+
+const nz=x=>{x&=255;Z=+!x;N=x>>7;return x};
+const push=d=>{ram[256+S]=d;S=(S-1)&255},pop=()=>ram[256+(S=(S+1)&255)];
+const getP=()=>C|Z<<1|I<<2|D<<3|32|V<<6|N<<7;
+const setP=p=>{C=p&1;Z=p>>1&1;I=p>>2&1;D=p>>3&1;V=p>>6&1;N=p>>7};
+const r16=a=>rd(a)|rd((a+1)&0xFFFF)<<8,z16=a=>ram[a&255]|ram[(a+1)&255]<<8;
+const next=()=>{const b=rd(PC);PC=(PC+1)&0xFFFF;return b},next16=()=>next()|next()<<8;
+function addr(m){switch(m){
+ case 1:{const a=PC;PC++;return a}case 2:return next();case 3:return(next()+X)&255;case 4:return(next()+Y)&255;
+ case 5:return next16();case 6:return(next16()+X)&0xFFFF;case 7:return(next16()+Y)&0xFFFF;
+ case 8:return z16(next()+X);case 9:return(z16(next())+Y)&0xFFFF;
+ case 10:{const o=next();return(PC+(o<128?o:o-256))&0xFFFF}
+ case 11:{const p=next16();return rd(p)|rd((p&0xFF00)|((p+1)&255))<<8}}return 0}
+function adc(m){const s=A+m+C;V=+!!(~(A^m)&(A^s)&128);C=+(s>255);A=nz(s)}
+function cmp(r,m){C=+(r>=m);nz(r-m)}
+function rmw(m,a,f){const x=f(m==12?A:rd(a));nz(x);if(m==12)A=x&255;else wr(a,x&255)}
+function pula(c,a){if(c){PC=a;ciclos--}}
+const F={
+LDA:a=>A=nz(rd(a)),LDX:a=>X=nz(rd(a)),LDY:a=>Y=nz(rd(a)),STA:a=>wr(a,A),STX:a=>wr(a,X),STY:a=>wr(a,Y),
+ORA:a=>A=nz(A|rd(a)),AND:a=>A=nz(A&rd(a)),EOR:a=>A=nz(A^rd(a)),ADC:a=>adc(rd(a)),SBC:a=>adc(rd(a)^255),
+CMP:a=>cmp(A,rd(a)),CPX:a=>cmp(X,rd(a)),CPY:a=>cmp(Y,rd(a)),
+BIT:a=>{const m=rd(a);Z=+!(A&m);N=m>>7;V=m>>6&1},
+ASL:(a,m)=>rmw(m,a,x=>{C=x>>7;return(x<<1)&255}),LSR:(a,m)=>rmw(m,a,x=>{C=x&1;return x>>1}),
+ROL:(a,m)=>rmw(m,a,x=>{const r=((x<<1)|C)&255;C=x>>7;return r}),ROR:(a,m)=>rmw(m,a,x=>{const r=(x>>1)|(C<<7);C=x&1;return r}),
+INC:(a,m)=>rmw(m,a,x=>(x+1)&255),DEC:(a,m)=>rmw(m,a,x=>(x-1)&255),
+INX:()=>X=nz(X+1),INY:()=>Y=nz(Y+1),DEX:()=>X=nz(X-1),DEY:()=>Y=nz(Y-1),
+TAX:()=>X=nz(A),TAY:()=>Y=nz(A),TXA:()=>A=nz(X),TYA:()=>A=nz(Y),TSX:()=>X=nz(S),TXS:()=>S=X,
+CLC:()=>C=0,SEC:()=>C=1,CLI:()=>I=0,SEI:()=>I=1,CLV:()=>V=0,CLD:()=>D=0,SED:()=>D=1,NOP:()=>{},
+PHA:()=>push(A),PLA:()=>A=nz(pop()),PHP:()=>push(getP()|16),PLP:()=>setP(pop()),
+JMP:a=>PC=a,JSR:a=>{const r=(PC-1)&0xFFFF;push(r>>8);push(r&255);PC=a},
+RTS:()=>{PC=((pop()|pop()<<8)+1)&0xFFFF},RTI:()=>{setP(pop());PC=pop()|pop()<<8},
+BRK:()=>{PC++;interrompe(0xFFFE,16)},
+BPL:a=>pula(!N,a),BMI:a=>pula(N,a),BVC:a=>pula(!V,a),BVS:a=>pula(V,a),BCC:a=>pula(!C,a),BCS:a=>pula(C,a),BNE:a=>pula(!Z,a),BEQ:a=>pula(Z,a)};
+function interrompe(vet,b){push(PC>>8);push(PC&255);push(getP()|b);I=1;PC=r16(vet)}
+function tick(){
+ if(nmi){nmi=0;interrompe(0xFFFA,0);ciclos-=7}
+ else{const o=T[next()]||['NOP',0,2];ciclos-=o[2];F[o[0]](addr(o[1]),o[1])}
+ while(ciclos<=0){ciclos+=341/3;linha=(linha+1)%262;
+  if(linha<240)render(linha);
+  else if(linha==241){status|=128;if(ctrl&128)nmi=1;fim=1;ctx.putImageData(img,0,0)}
+  else if(linha==261){status&=31;if(mask&0x18)v=t}
+ }
+}
+function quadro(){for(const[k,x]of travas){const[r,o]=k.split(':');mem(r)[+o]=x}fim=0;while(!fim)tick()}
+function reset(){
+ A=X=Y=0;S=253;setP(4);nmi=ctrl=mask=status=oamAd=v=t=fx=w=buf=linha=banco=cbanco=0;ciclos=114;PC=r16(0xFFFC)}
+function carrega(b){
+ if(b[0]!=78||b[1]!=69||b[2]!=83||b[3]!=26)throw Error('Este arquivo não é uma ROM iNES (.nes).');
+ const m=(b[6]>>4)|(b[7]&240);if(![0,2,3].includes(m))throw Error('Mapper '+m+' ainda não é suportado.');
+ let o=16+(b[6]&4?512:0);mapper=m;vert=b[6]&1;
+ prg=b.slice(o,o+=b[4]*16384);chrRam=!b[5];chr=chrRam?new Uint8Array(8192):b.slice(o,o+b[5]*8192);
+ [ram,sram,vram,pal,oam].forEach(x=>x.fill(0));travas.clear();reset();
+}
+/* ---------- inspetor ---------- */
+let pag=0,sel=0;
+const mem=r=>({ram,prg,chr,vram,pal})[r];
+const base=r=>({ram:0,prg:0x8000,chr:0,vram:0x2000,pal:0x3F00})[r];
+function grade(){
+ const r=$('area').value,m=mem(r);if(!m)return;
+ let h='<table><tr><th></th>'+[...Array(16)].map((_,i)=>'<th>'+hx(i,1)).join('');
+ for(let i=pag;i<Math.min(pag+256,m.length);i++){
+  if(!(i%16))h+='<tr><th>'+hx(base(r)+i,4);
+  h+=`<td data-i="${i}" class="${i==sel?'s':''}">${$('bin').checked?bn(m[i]):hx(m[i])}`}
+ $('grade').innerHTML=h+'</table>';
+}
+function detalhe(){
+ const r=$('area').value,m=mem(r);if(!m)return;
+ const x=m[sel],bits=bn(x);
+ $('info').textContent=`Endereço $${hx(base(r)+sel,4)}: hex $${hx(x)}, decimal ${x}, binário %${bits}, com sinal ${x<128?x:x-256}`;
+ $('bits').innerHTML=[...bits].map((b,i)=>`<button data-b="${7-i}" title="bit ${7-i}">${b}</button>`).join('');
+ const p=[...bits].map((b,i)=>b=='1'?2**(7-i):0).filter(Boolean);
+ $('conta').textContent=`Soma das potências de 2: ${p.join(' + ')||0} = ${x}\nHex: ${x>>4} × 16 + ${x&15} = ${x}`;
+ $('trava').checked=travas.has(r+':'+sel);
+ $('boxTile').hidden=r!='chr';
+ if(r=='chr'){const c=$('tile').getContext('2d'),s=sel&~15;
+  for(let y=0;y<8;y++)for(let k=0;k<8;k++){const q=((m[s+y]>>(7-k))&1)+2*((m[s+y+8]>>(7-k))&1),g=q*85;c.fillStyle=`rgb(${g},${g},${g})`;c.fillRect(k,y,1,1)}}
+}
+function grava(x){const r=$('area').value;if(!mem(r))return;mem(r)[sel]=x;if(travas.has(r+':'+sel))travas.set(r+':'+sel,x);grade();detalhe()}
+function cpuInfo(){
+ if(!prg)return;let s=`PC $${hx(PC,4)}  A $${hx(A)}  X $${hx(X)}  Y $${hx(Y)}  SP $${hx(S)}\nFlags NV1BDIZC: %${bn(getP())}\n`;
+ let a=PC;for(let i=0;i<5&&a>=0x8000;i++){const o=T[rd(a)]||['???',0],n=[1,2,2,2,2,3,3,3,2,2,2,3,1][o[1]];
+  let b=[];for(let k=0;k<n;k++)b.push(hx(rd((a+k)&0xFFFF)));s+=`\n$${hx(a,4)}  ${b.join(' ').padEnd(9)} ${o[0]}`;a=(a+n)&0xFFFF}
+ $('cpu').textContent=s;
+}
+const atualiza=()=>{grade();detalhe();cpuInfo()};
+// [nome, endereço na RAM, valor]
+[['9 vidas',0x75A,8],['99 moedas',0x75E,99],['Mario grande',0x756,1],['Mario de fogo',0x756,2],['Estrela',0x79F,35],['Tempo 999',0x7F8,9,3]].forEach(([n,a,x,q=1])=>{
+ const b=document.createElement('button');b.textContent=n;b.onclick=()=>{ram.fill(x,a,a+q);if(a==0x756)ram[0x754]=0;atualiza()};$('truques').append(b)});
+
+/* ---------- controles ---------- */
+let rodando=1,antes=0,acum=0,cont=0;
+function erro(e){rodando=0;$('pausa').textContent='Continuar';$('msg').textContent='Emulação parada: '+e.message+' Reinicie ou carregue a ROM de novo.'}
+const seguro=f=>{if(!prg)return;try{f()}catch(e){erro(e)}atualiza()};
+$('rom').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+ try{carrega(new Uint8Array(await f.arrayBuffer()));rodando=1;$('pausa').textContent='Pausar';$('msg').textContent=f.name+' carregado.';e.target.blur();atualiza()}catch(x){$('msg').textContent=x.message}};
+$('pausa').onclick=()=>{rodando^=1;$('pausa').textContent=rodando?'Pausar':'Continuar';atualiza()};
+const pausar=()=>{rodando=0;$('pausa').textContent='Continuar'};
+$('passo').onclick=()=>{pausar();seguro(tick)};$('quadro').onclick=()=>{pausar();seguro(quadro)};
+$('reset').onclick=()=>seguro(reset);
+$('grade').onclick=e=>{const i=e.target.dataset.i;if(i!=null){sel=+i;$('val').value=hx(mem($('area').value)[sel]);grade();detalhe()}};
+$('bits').onclick=e=>{const b=e.target.dataset.b;if(b!=null)grava(mem($('area').value)[sel]^(1<<b))};
+$('gravar').onclick=()=>{const s=$('val').value.trim();if(/^[0-9a-f]{1,2}$/i.test(s))grava(parseInt(s,16));else $('info').textContent='Digite um valor de 00 a FF.'};
+$('trava').onchange=e=>{const r=$('area').value,k=r+':'+sel;if(e.target.checked&&mem(r))travas.set(k,mem(r)[sel]);else travas.delete(k)};
+function vai(i){const m=mem($('area').value);if(!m)return;sel=Math.max(0,Math.min(m.length-1,i));pag=sel&~255;grade();detalhe()}
+$('ir').onclick=()=>vai((parseInt($('end').value,16)||0)-base($('area').value));
+$('ant').onclick=()=>vai(pag-256);$('prox').onclick=()=>vai(pag+256);
+$('area').onchange=()=>{$('end').value=hx(base($('area').value),4);vai(0)};
+$('bin').onchange=grade;
+const teclas={KeyX:1,KeyZ:2,ShiftLeft:4,ShiftRight:4,Enter:8,ArrowUp:16,ArrowDown:32,ArrowLeft:64,ArrowRight:128};
+const tecla=d=>e=>{const b=teclas[e.code];if(!b||/INPUT|SELECT/.test(e.target.tagName)&&e.target.type!='checkbox')return;
+ e.preventDefault();pad=d?pad|b:pad&~b};
+onkeydown=tecla(1);onkeyup=tecla(0);onblur=()=>pad=0;
+function loop(agora){
+ acum+=Math.min(agora-antes,100);antes=agora;
+ while(acum>=1000/60.0988){acum-=1000/60.0988;
+  if(rodando&&prg){try{quadro()}catch(e){erro(e)}if(++cont%20==0)atualiza()}}
+ requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</html>
